@@ -1,0 +1,55 @@
+#!/usr/bin/expect -f
+
+set timeout 30
+set host "ammar-pc.local"
+set user "ammar"
+set password1 "wtf0984321"
+set password2 "0984321"     
+
+# Start SFTP connection
+spawn sftp $user@$host
+
+# Handle first password prompt
+expect {
+    "password:" {
+        send "$password1\r"
+    }
+    "Password:" {
+        send "$password1\r"
+    }
+    timeout {
+        puts "Timeout waiting for first password prompt"
+        exit 1
+    }
+}
+
+# Handle second password prompt
+expect {
+    "password:" {
+        send "$password2\r"
+    }
+    "Password:" {
+        send "$password2\r"
+    }
+    "sftp>" {
+        # Already connected after first password
+    }
+    timeout {
+        puts "Timeout waiting for second password prompt"
+        exit 1
+    }
+}
+
+# Wait for SFTP prompt
+expect "sftp>"
+
+# Change to home directory to access .ssh folder
+send "cd /home/ammar\r"
+expect "sftp>"
+
+# Download the .ssh folder recursively
+send "get -r .ssh\r"
+expect -timeout 300 "sftp>"
+
+send "bye\r"
+expect eof

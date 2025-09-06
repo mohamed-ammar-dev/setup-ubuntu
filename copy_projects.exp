@@ -1,0 +1,321 @@
+#!/usr/bin/expect -f
+
+set timeout 30
+set host "ammar-pc.local"
+set user "ammar"
+set password1 "wtf0984321"
+set password2 "0984321"
+
+# Get command from command line arguments
+set command [lindex $argv 0]
+
+if {$argc == 0} {
+    puts "Usage: $argv0 <command_type> [args...]"
+    puts "Commands: ssh <command>, sftp_get <remote_file> <local_path>, sftp_put <local_file> <remote_path>"
+    exit 1
+}
+
+proc authenticate_ssh {} {
+    global password1 password2
+    
+    expect {
+        "Are you sure you want to continue connecting (yes/no" {
+            send "yes\r"
+            exp_continue
+        }
+        "password:" {
+            send "$password1\r"
+        }
+        "Password:" {
+            send "$password1\r"
+        }
+        timeout {
+            puts "Timeout waiting for first password prompt"
+            exit 1
+        }
+    }
+    
+    expect {
+        "password:" {
+            send "$password2\r"
+        }
+        "Password:" {
+            send "$password2\r"
+        }
+        -re ".*\[\$#>%\].*" {
+            # Connected - matches various shell prompts
+            puts "DEBUG: Successfully authenticated"
+        }
+        timeout {
+            puts "Timeout waiting for shell prompt after authentication"
+            exit 1
+        }
+    }
+}
+
+proc authenticate_sftp {} {
+    global password1 password2
+    
+    expect {
+        "Are you sure you want to continue connecting (yes/no" {
+            send "yes\r"
+            exp_continue
+        }
+        "password:" {
+            send "$password1\r"
+        }
+        "Password:" {
+            send "$password1\r"
+        }
+        timeout {
+            puts "Timeout waiting for first password prompt"
+            exit 1
+        }
+    }
+    
+    expect {
+        "password:" {
+            send "$password2\r"
+        }
+        "Password:" {
+            send "$password2\r"
+        }
+        "sftp>" {
+            # Connected to SFTP
+            puts "DEBUG: Successfully authenticated to SFTP"
+        }
+        timeout {
+            puts "Timeout waiting for SFTP prompt"
+            exit 1
+        }
+    }
+}
+
+# Handle different command types
+if {$command == "ssh"} {
+    set ssh_command [lindex $argv 1]
+    
+    puts "DEBUG: Executing SSH command: $ssh_command"
+    
+    spawn ssh $user@$host
+    authenticate_ssh
+    
+    # Switch to bash for consistent command execution
+    send "bash\r"
+    expect {
+        -timeout 10 -re ".*\[\$#\].*" {
+            puts "DEBUG: Switched to bash"
+        }
+        timeout {
+            puts "DEBUG: Might already be in bash or compatible shell"
+        }
+    }
+    
+    # Set longer timeout for zip operations (10 minutes)
+    set timeout 600
+    
+    # Execute the command
+    send "$ssh_command\r"
+    
+    # Wait for command completion - look for the prompt after command execution
+    expect {
+        -re "All zip files created.*\[\$#>%\]" {
+            puts "DEBUG: Zip command completed successfully"
+        }
+        -re ".*\[\$#>%\].*" {
+            puts "DEBUG: Command completed (prompt detected)"
+        }
+        eof {
+            puts "DEBUG: Connection closed unexpectedly"
+            exit 1
+        }
+        timeout {
+            puts "ERROR: Command timed out after 10 minutes"
+            exit 1
+        }
+    }
+    
+    # Give it a moment to ensure output is complete
+    sleep 1
+    
+    # Exit cleanly
+    send "exit\r"
+    expect {
+        -timeout 5 -re ".*\[\$#>%\].*" {
+            send "exit\r"
+        }
+        eof {
+            # Connection closed
+        }
+        timeout {
+            # Force close
+        }
+    }
+    
+    expect eof
+    
+} elseif {$command == "sftp_get"} {
+    set remote_file [lindex $argv 1]
+    set local_path [lindex $argv 2]
+    
+    puts "DEBUG: Starting SFTP transfer of $remote_file to $local_path"
+    
+    spawn sftp $user@$host
+    authenticate_sftp
+    
+    # Longer timeout for file transfers (15 minutes for large files)
+    set timeout 900
+    
+    expect "sftp>"
+    
+    # Show current remote directory
+    send "pwd\r"
+    expect "sftp>"
+    
+    # Change to local directory if specified
+    if {$local_path != ""} {
+        send "lcd $local_path\r"
+        expect "sftp>"
+        send "lpwd\r"
+        expect "sftp>"
+    }
+    
+    # Get file size first to know what we're dealing with
+    send "ls -la [file dirname $remote_file]/[file tail $remote_file]\r"
+    expect "sftp>"
+    
+    # Try to enable progress - note that it might fail or show "disabled"
+    send "progress\r"
+    expect {
+        "Progress meter enabled" {
+            puts "DEBUG: Progress meter enabled"
+            expect "sftp>"
+        }
+        "Progress meter disabled" {
+            puts "DEBUG: Progress meter is disabled (will transfer without progress)"
+            expect "sftp>"
+        }
+        "sftp>" {
+            puts "DEBUG: Progress command processed"
+        }
+        timeout {
+            puts "DEBUG: Progress command timed out, continuing"
+        }
+    }
+    
+    # Start the download
+    puts "DEBUG: Starting file transfer (this may take several minutes for large files)..."
+    send "get $remote_file\r"
+    
+    # Wait for download completion with multiple possible outcomes
+    expect {
+        -re "Fetching.*to.*\r\n" {
+            puts "DEBUG: Transfer started..."
+            exp_continue
+        }
+        -re "100%.*" {
+            puts "DEBUG: Transfer showing 100% complete"
+            expect "sftp>"
+        }
+        -re "\[0-9\]+ bytes.*sftp>" {
+            puts "DEBUG: Transfer completed (bytes transferred message)"
+        }
+        "sftp>" {
+            # Sometimes the transfer completes without any message
+            puts "DEBUG: Transfer appears complete (prompt returned)"
+        }
+        "not found" {
+            puts "ERROR: Remote file not found: $remote_file"
+            send "bye\r"
+            expect eof
+            exit 1
+        }
+        "Permission denied" {
+            puts "ERROR: Permission denied accessing: $remote_file"
+            send "bye\r"
+            expect eof
+            exit 1
+        }
+        eof {
+            puts "ERROR: Connection closed during transfer"
+            exit 1
+        }
+        timeout {
+            puts "ERROR: Transfer timed out after 15 minutes"
+            # Try to check if file was partially transferred
+            send "\r"
+            expect {
+                "sftp>" {
+                    puts "DEBUG: Got prompt after timeout, checking local file..."
+                    send "lls -la [file tail $remote_file]\r"
+                    expect "sftp>"
+                    send "bye\r"
+                    expect eof
+                    exit 1
+                }
+                timeout {
+                    exit 1
+                }
+            }
+        }
+    }
+    
+    # Verify the transfer by checking local file
+    puts "DEBUG: Verifying transfer..."
+    send "lls -la [file tail $remote_file]\r"
+    expect {
+        -re "(\[0-9\]+).*[file tail $remote_file]" {
+            puts "DEBUG: Local file exists with size"
+        }
+        "sftp>" {
+            puts "DEBUG: Local file check completed"
+        }
+        timeout {
+            puts "WARNING: Could not verify local file"
+        }
+    }
+    
+    # Clean exit
+    send "bye\r"
+    expect eof
+    
+    puts "DEBUG: SFTP transfer session completed"
+    
+} elseif {$command == "sftp_put"} {
+    set local_file [lindex $argv 1]
+    set remote_path [lindex $argv 2]
+    
+    spawn sftp $user@$host
+    authenticate_sftp
+    
+    # Longer timeout for file transfers
+    set timeout 900
+    
+    expect "sftp>"
+    
+    if {$remote_path != ""} {
+        send "cd $remote_path\r"
+        expect "sftp>"
+    }
+    
+    send "put $local_file\r"
+    expect {
+        -re "100%.*sftp>" {
+            puts "DEBUG: Upload completed successfully"
+        }
+        "sftp>" {
+            puts "DEBUG: Upload completed"
+        }
+        timeout {
+            puts "ERROR: Upload timed out"
+            exit 1
+        }
+    }
+    
+    send "bye\r"
+    expect eof
+    
+} else {
+    puts "Unknown command: $command"
+    exit 1
+}
